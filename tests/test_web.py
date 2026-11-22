@@ -15,8 +15,7 @@ class TestMigrationRunner(unittest.TestCase):
         state = runner.get_state()
         self.assertEqual(state["status"], "IDLE")
         self.assertEqual(state["copied_rows"], 0)
-        self.assertFalse(state["is_paused"])
-        self.assertFalse(state["is_cancelled"])
+        self.assertIn("test_mode", state)
 
     def test_runner_prepare_demo(self):
         runner = MigrationRunner()
@@ -26,31 +25,11 @@ class TestMigrationRunner(unittest.TestCase):
         self.assertEqual(state["status"], "READY_FOR_COPY")
         self.assertIsNotNone(state["migration_id"])
 
-    def test_runner_pause_and_resume_and_cancel(self):
+    def test_runner_has_no_pause_or_cancel_controls(self):
         runner = MigrationRunner()
-        runner.prepare("ALTER TABLE schemamigrate_demo.customers ADD COLUMN test_col int")
-        
-        # Start copy in demo mode with throttle
-        start_res = runner.start_copy(batch_size=100, throttle=0.05)
-        self.assertEqual(start_res["status"], "ok")
-        self.assertEqual(runner.get_state()["status"], "COPYING")
-
-        # Pause copy
-        pause_res = runner.pause_copy()
-        self.assertEqual(pause_res["status"], "ok")
-        self.assertEqual(runner.get_state()["status"], "PAUSED")
-        self.assertTrue(runner.get_state()["is_paused"])
-
-        # Resume copy
-        resume_res = runner.resume_copy()
-        self.assertEqual(resume_res["status"], "ok")
-        self.assertEqual(runner.get_state()["status"], "COPYING")
-        self.assertFalse(runner.get_state()["is_paused"])
-
-        # Cancel copy
-        cancel_res = runner.cancel_migration()
-        self.assertEqual(cancel_res["status"], "ok")
-        self.assertEqual(runner.get_state()["status"], "ABORTED")
+        self.assertFalse(hasattr(runner, "pause_copy"))
+        self.assertFalse(hasattr(runner, "resume_copy"))
+        self.assertFalse(hasattr(runner, "cancel_migration"))
 
     def test_runner_cutover_and_rollback_and_finalize(self):
         runner = MigrationRunner()
@@ -112,8 +91,8 @@ class TestWebServer(unittest.TestCase):
                 self.assertEqual(resp.headers.get_content_type(), "text/html")
                 html = resp.read().decode("utf-8")
                 self.assertIn("SchemaMigrate", html)
-                self.assertIn("Pause", html)
-                self.assertIn("Cancel Migration", html)
+                self.assertNotIn("Cancel Migration", html)
+                self.assertIn("Test method", html)
         except Exception as e:
             self.skipTest(f"Loopback network restricted: {e}")
 
@@ -128,58 +107,14 @@ class TestWebServer(unittest.TestCase):
         except Exception as e:
             self.skipTest(f"Loopback network restricted: {e}")
 
-    def test_api_pause_resume_endpoints(self):
+    def test_control_endpoints_removed(self):
         try:
-            # Prepare
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/prepare",
-                data=json.dumps({"sql": "ALTER TABLE test ADD COLUMN col int"}).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
-
-            # Start copy
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/copy/start",
-                data=json.dumps({"batch_size": 100, "throttle": 0.5}).encode(),
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
-
-            # Pause
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/copy/pause",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data["status"], "ok")
-
-            # Resume
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/copy/resume",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data["status"], "ok")
-
-            # Cancel
-            req = urllib.request.Request(
-                f"http://127.0.0.1:{self.port}/api/cancel",
-                data=b"{}",
-                headers={"Content-Type": "application/json"},
-            )
-            with urllib.request.urlopen(req) as resp:
-                self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode("utf-8"))
-                self.assertEqual(data["status"], "ok")
+            for path in ("/api/copy/pause", "/api/copy/resume", "/api/cancel"):
+                req = urllib.request.Request(f"http://127.0.0.1:{self.port}{path}", data=b"{}",
+                                             headers={"Content-Type": "application/json"})
+                with self.assertRaises(urllib.error.HTTPError) as err:
+                    urllib.request.urlopen(req)
+                self.assertEqual(err.exception.code, 404)
         except Exception as e:
             self.skipTest(f"Loopback network restricted: {e}")
 

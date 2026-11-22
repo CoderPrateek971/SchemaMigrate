@@ -1,21 +1,22 @@
-"""Background migration runner supporting real-time tracking, pause, resume, and cancel."""
+"""Background migration runner with real-time progress and SSE updates."""
 from __future__ import annotations
 
 from collections import deque
-from datetime import datetime, timezone
+from datetime import datetime
 import json
 import queue
 import threading
 import time
 from typing import Any
 from uuid import UUID, uuid4
+from zoneinfo import ZoneInfo
 
 try:
     from schemamigrate.copy_engine import catch_up, copy_batch
     from schemamigrate.cutover import cutover, rollback
     from schemamigrate.database import connect, inspect_request
     from schemamigrate.handoff import create_handoff
-    from schemamigrate.lifecycle import abort_preparation, finalize_migration
+    from schemamigrate.lifecycle import finalize_migration
     from schemamigrate.parser.request_parser import from_sql
     from schemamigrate.planner import build_plan
     from schemamigrate.prepare import prepare_migration
@@ -26,14 +27,11 @@ except ImportError:
 
 
 class MigrationRunner:
-    """Manages active migration state, background execution, pause/resume, and SSE broadcast."""
+    """Manages active migration state, execution, and SSE broadcast."""
 
     def __init__(self, dsn: str | None = None) -> None:
         self.dsn = dsn
         self.lock = threading.Lock()
-        self.pause_event = threading.Event()
-        self.pause_event.set()  # set = running, clear = paused
-        self.cancel_event = threading.Event()
         self.worker_thread: threading.Thread | None = None
         self.subscribers: set[queue.Queue[str]] = set()
         self.logs: deque[dict[str, Any]] = deque(maxlen=300)
@@ -41,11 +39,11 @@ class MigrationRunner:
         # Active migration data
         self.session: dict[str, Any] = {
             "migration_id": None,
-            "status": "IDLE",  # IDLE, PLANNING, PREPARED, COPYING, PAUSED, COPY_READY, SWAPPED, ROLLED_BACK, ABORTED, FINALIZED
-            "source_table": "schemamigrate_demo.customers",
+            "status": "IDLE",  # IDLE, PLANNING, PREPARED, COPYING, COPY_READY, SWAPPED, ROLLED_BACK, FINALIZED, ERROR
+            "source_table": None,
             "shadow_table": None,
             "old_table": None,
-            "requested_column": "loyalty_level integer DEFAULT 1",
+            "requested_column": None,
             "copied_rows": 0,
             "estimated_rows": 1000,
             "batch_size": 250,
@@ -55,6 +53,8 @@ class MigrationRunner:
             "events_applied": 0,
             "verification": None,
             "is_simulation": False,
+            "test_mode": "direct",
+            "dataset_rows": 1000,
             "started_at": None,
             "updated_at": None,
             "error": None,
@@ -87,7 +87,7 @@ class MigrationRunner:
 
     def log(self, text: str, level: str = "info") -> None:
         entry = {
-            "timestamp": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+            "timestamp": datetime.now(ZoneInfo("Asia/Kolkata")).strftime("%H:%M:%S IST"),
             "text": text,
             "level": level,
         }
@@ -98,8 +98,6 @@ class MigrationRunner:
         with self.lock:
             state = dict(self.session)
             state["logs"] = list(self.logs)
-            state["is_paused"] = not self.pause_event.is_set()
-            state["is_cancelled"] = self.cancel_event.is_set()
             state["has_dsn"] = bool(self.dsn)
             pct = 0.0
             if state["estimated_rows"] and state["estimated_rows"] > 0:
@@ -135,17 +133,30 @@ class MigrationRunner:
         }
         return {"status": "ok", "plan": sim_plan, "request": {"sql": sql_statement}}
 
-    def prepare(self, sql_statement: str, dsn: str | None = None, allow_risky: bool = False) -> dict[str, Any]:
+    def prepare(
+        self,
+        sql_statement: str,
+        dsn: str | None = None,
+        allow_risky: bool = False,
+        dataset_rows: int = 1000,
+        test_mode: str = "direct",
+    ) -> dict[str, Any]:
         target_dsn = dsn or self.dsn
+        if dataset_rows not in (1000, 5000, 10000, 50000, 100000, 1000000):
+            return {"status": "error", "message": "Choose a supported demo dataset size."}
+        if test_mode not in ("direct", "concurrent_writes"):
+            return {"status": "error", "message": "Choose direct copy or concurrent writes."}
         with self.lock:
             self.session["requested_column"] = sql_statement
-            self.session["started_at"] = datetime.now(timezone.utc).isoformat()
-            self.cancel_event.clear()
-            self.pause_event.set()
+            self.session["started_at"] = datetime.now(ZoneInfo("Asia/Kolkata")).isoformat()
+            self.session["dataset_rows"] = dataset_rows
+            self.session["test_mode"] = test_mode
 
         if target_dsn:
             try:
                 request = from_sql(sql_statement)
+                if test_mode == "concurrent_writes" and (request.schema, request.table) != ("schemamigrate_demo", "customers"):
+                    raise ValueError("Concurrent-write testing is available only for schemamigrate_demo.customers.")
                 with connect(target_dsn) as conn:
                     facts = inspect_request(conn, request)
                     plan = build_plan(facts, request)
@@ -190,7 +201,7 @@ class MigrationRunner:
                 "shadow_table": f"customers_shadow_{sim_id[:8]}",
                 "old_table": None,
                 "copied_rows": 0,
-                "estimated_rows": 1000,
+                "estimated_rows": dataset_rows,
                 "copy_complete": False,
                 "is_simulation": True,
                 "error": None,
@@ -200,21 +211,19 @@ class MigrationRunner:
         return {"status": "ok", "migration_id": sim_id, "demo": True}
 
     # -------------------------------------------------------------------------
-    # Batch Copying with Pause, Resume, and Cancel
+    # Batch Copying
     # -------------------------------------------------------------------------
 
     def start_copy(self, batch_size: int = 250, throttle: float = 0.3) -> dict[str, Any]:
         with self.lock:
             if self.worker_thread and self.worker_thread.is_alive():
                 return {"status": "error", "message": "Copy is already running"}
-            if self.session["status"] not in ("READY_FOR_COPY", "COPYING", "PAUSED"):
+            if self.session["status"] not in ("READY_FOR_COPY", "COPYING"):
                 return {"status": "error", "message": f"Cannot copy when status is {self.session['status']}"}
 
             self.session["batch_size"] = max(10, min(10000, batch_size))
             self.session["throttle"] = max(0.0, min(5.0, throttle))
             self.session["status"] = "COPYING"
-            self.pause_event.set()
-            self.cancel_event.clear()
 
         self.log(f"Starting batch copy: batch_size={batch_size}, throttle={throttle}s", "info")
         self.broadcast("state_change", self.get_state())
@@ -226,77 +235,92 @@ class MigrationRunner:
         self.worker_thread.start()
         return {"status": "ok", "message": "Copy started"}
 
-    def pause_copy(self) -> dict[str, Any]:
-        with self.lock:
-            if self.session["status"] != "COPYING":
-                return {"status": "error", "message": f"Cannot pause when status is {self.session['status']}"}
-            self.pause_event.clear()
-            self.session["status"] = "PAUSED"
-        self.log("PAUSED: Batch copy paused by user from web UI. Current progress saved.", "warn")
-        self.broadcast("state_change", self.get_state())
-        return {"status": "ok", "message": "Copy paused"}
-
-    def resume_copy(self) -> dict[str, Any]:
-        with self.lock:
-            if self.session["status"] != "PAUSED":
-                return {"status": "error", "message": f"Cannot resume when status is {self.session['status']}"}
-            self.session["status"] = "COPYING"
-            self.pause_event.set()
-        self.log("RESUMED: Resuming batch copy from last committed primary key cursor.", "info")
-        self.broadcast("state_change", self.get_state())
-        return {"status": "ok", "message": "Copy resumed"}
-
-    def cancel_migration(self) -> dict[str, Any]:
-        mid = self.session.get("migration_id")
-        self.log("CANCEL: Migration cancellation requested from web UI.", "warn")
-        self.cancel_event.set()
-        self.pause_event.set()  # Unblock if waiting in pause
-
-        # Wait briefly for worker thread to exit cleanly
-        if self.worker_thread and self.worker_thread.is_alive():
-            self.worker_thread.join(timeout=2.0)
-
-        # Database abort cleanup if real DB
-        if self.dsn and mid and not self.session.get("is_simulation"):
-            try:
-                with connect(self.dsn) as conn:
-                    abort_preparation(conn, mid)
-                    conn.commit()
-                self.log(f"Aborted migration {mid}. Dropped shadow table and trigger.", "success")
-            except Exception as e:
-                self.log(f"Error during abort cleanup: {e}", "error")
-
-        with self.lock:
-            self.session["status"] = "ABORTED"
-            self.session["copy_complete"] = False
-
-        self.log("Migration ABORTED. Safe cleanup complete.", "info")
-        self.broadcast("state_change", self.get_state())
-        return {"status": "ok", "message": "Migration cancelled and cleaned up"}
-
     # -------------------------------------------------------------------------
     # Worker Loops
     # -------------------------------------------------------------------------
+
+    def _run_simulated_copy(self) -> None:
+        total = self.session["estimated_rows"] or 1000
+        batch_size = self.session["batch_size"]
+        concurrent_events = 5 if self.session.get("test_mode") == "concurrent_writes" else 0
+
+        try:
+            while self.session["copied_rows"] < total:
+
+                throttle = self.session["throttle"]
+                if throttle > 0:
+                    time.sleep(throttle)
+                else:
+                    time.sleep(0.01)
+
+                with self.lock:
+                    next_batch = min(batch_size, total - self.session["copied_rows"])
+                    self.session["copied_rows"] += next_batch
+                    current_copied = self.session["copied_rows"]
+
+                pct = min(100.0, round((current_copied / total) * 100, 1))
+                self.log(f"Copied batch: {next_batch} rows ({current_copied} / {total} - {pct}%)", "info")
+                self.broadcast("progress", self.get_state())
+
+            time.sleep(0.5)
+            if concurrent_events:
+                self.log("Concurrent-write test: 5 live changes were captured during the copy.", "info")
+            self.log(f"Applying forward captured changes: {concurrent_events} live writes caught up.", "info")
+            time.sleep(0.4)
+
+            verif = {
+                "verified": True,
+                "source_rows": total + concurrent_events,
+                "shadow_rows": total + concurrent_events,
+                "original_columns_match": True,
+                "note": "Point-in-time check. Cutover repeats comparison under locks.",
+            }
+            with self.lock:
+                self.session["events_applied"] = concurrent_events
+                self.session["verification"] = verif
+                self.session["status"] = "COPY_READY"
+                self.session["copy_complete"] = True
+
+            self.log("Verification PASSED: Source & Shadow row counts match. Ready for Cutover.", "success")
+            self.broadcast("state_change", self.get_state())
+
+        except Exception as e:
+            self.log(f"Demo worker error: {e}", "error")
+            with self.lock:
+                self.session["status"] = "ERROR"
+                self.session["error"] = str(e)
+            self.broadcast("state_change", self.get_state())
+
+    def _write_concurrent_demo_rows(self, dsn: str) -> None:
+        """Insert a small, finite set of test rows into the isolated demo table."""
+        with connect(dsn) as conn:
+            with conn.cursor() as cur:
+                cur.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM schemamigrate_demo.customers")
+                next_id = cur.fetchone()[0]
+            for offset in range(5):
+                row_id = next_id + offset
+                with conn.cursor() as cur:
+                    cur.execute(
+                        """INSERT INTO schemamigrate_demo.customers (id, full_name, email, created_at)
+                           VALUES (%s, %s, %s, now())""",
+                        (row_id, f"Dashboard Test User {row_id}", f"dashboard-test-{row_id}@example.test"),
+                    )
+                conn.commit()
+                time.sleep(0.05)
 
     def _run_real_copy(self) -> None:
         mid = self.session["migration_id"]
         batch_size = self.session["batch_size"]
         throttle = self.session["throttle"]
-        copied_this_run = 0
+        concurrent_writer: threading.Thread | None = None
+        writer_errors: list[Exception] = []
 
         try:
-            while not self.cancel_event.is_set():
-                # Check pause
-                if not self.pause_event.is_set():
-                    self.pause_event.wait()
-                    if self.cancel_event.is_set():
-                        break
-
+            while True:
                 with connect(self.dsn) as conn:
                     result = copy_batch(conn, mid, batch_size)
                     conn.commit()
 
-                copied_this_run += result["copied_this_batch"]
                 with self.lock:
                     self.session["copied_rows"] = result["copied_total"]
 
@@ -309,22 +333,35 @@ class MigrationRunner:
                 )
                 self.broadcast("progress", self.get_state())
 
+                if self.session.get("test_mode") == "concurrent_writes" and concurrent_writer is None and not result["copy_complete"]:
+                    self.log("Concurrent-write test: inserting 5 demo rows while the copy runs.", "warn")
+
+                    def write_rows() -> None:
+                        try:
+                            self._write_concurrent_demo_rows(self.dsn)
+                        except Exception as exc:
+                            writer_errors.append(exc)
+
+                    concurrent_writer = threading.Thread(target=write_rows, daemon=True)
+                    concurrent_writer.start()
+                    concurrent_writer.join(timeout=10)
+                    if concurrent_writer.is_alive():
+                        raise TimeoutError("Concurrent demo writes did not finish within 10 seconds.")
+                    if writer_errors:
+                        raise RuntimeError(f"Concurrent demo write failed: {writer_errors[0]}")
+
                 if result["copy_complete"]:
                     break
 
                 if throttle > 0:
                     time.sleep(throttle)
 
-            if self.cancel_event.is_set():
-                return
-
-            # Catch up forward change events
             self.log("Catching up forward change capture events...", "info")
             with connect(self.dsn) as conn:
                 events = catch_up(conn, mid, "FORWARD")
                 conn.commit()
                 verif = verify_migration(conn, mid)
-                status_rec = get_status(conn, mid)
+                get_status(conn, mid)
 
             with self.lock:
                 self.session["events_applied"] = events
@@ -333,75 +370,13 @@ class MigrationRunner:
                 self.session["copy_complete"] = True
 
             self.log(
-                f"Catch-up complete ({events} events applied). "
-                f"Verification: {'PASSED' if verif.get('verified') else 'FAILED'}. "
-                "Ready for Person C cutover.",
+                f"Catch-up complete ({events} events applied). Verification: "
+                f"{'PASSED' if verif.get('verified') else 'FAILED'}. Ready for cutover.",
                 "success" if verif.get("verified") else "error",
             )
             self.broadcast("state_change", self.get_state())
-
         except Exception as e:
             self.log(f"Worker encountered error: {e}", "error")
-            with self.lock:
-                self.session["status"] = "ERROR"
-                self.session["error"] = str(e)
-            self.broadcast("state_change", self.get_state())
-
-    def _run_simulated_copy(self) -> None:
-        total = self.session["estimated_rows"] or 1000
-        batch_size = self.session["batch_size"]
-
-        try:
-            while not self.cancel_event.is_set() and self.session["copied_rows"] < total:
-                # Handle pause
-                if not self.pause_event.is_set():
-                    self.pause_event.wait()
-                    if self.cancel_event.is_set():
-                        break
-
-                throttle = self.session["throttle"]
-                if throttle > 0:
-                    time.sleep(throttle)
-                else:
-                    time.sleep(0.1)
-
-                if self.cancel_event.is_set():
-                    break
-
-                with self.lock:
-                    next_batch = min(batch_size, total - self.session["copied_rows"])
-                    self.session["copied_rows"] += next_batch
-                    current_copied = self.session["copied_rows"]
-
-                pct = min(100.0, round((current_copied / total) * 100, 1))
-                self.log(f"Copied batch: {next_batch} rows ({current_copied} / {total} - {pct}%)", "info")
-                self.broadcast("progress", self.get_state())
-
-            if self.cancel_event.is_set():
-                return
-
-            time.sleep(0.5)
-            self.log("Applying forward captured changes: 3 live writes caught up.", "info")
-            time.sleep(0.4)
-
-            verif = {
-                "verified": True,
-                "source_rows": total,
-                "shadow_rows": total,
-                "original_columns_match": True,
-                "note": "Point-in-time check. Cutover repeats comparison under locks.",
-            }
-            with self.lock:
-                self.session["events_applied"] = 3
-                self.session["verification"] = verif
-                self.session["status"] = "COPY_READY"
-                self.session["copy_complete"] = True
-
-            self.log("Verification PASSED: Source & Shadow row counts match. Ready for Cutover.", "success")
-            self.broadcast("state_change", self.get_state())
-
-        except Exception as e:
-            self.log(f"Demo worker error: {e}", "error")
             with self.lock:
                 self.session["status"] = "ERROR"
                 self.session["error"] = str(e)

@@ -5,10 +5,21 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import queue
+import sys
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
 from schemamigrate.web.runner import MigrationRunner
+
+
+class DashboardHTTPServer(ThreadingHTTPServer):
+    """Hide normal browser disconnects while preserving unexpected tracebacks."""
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        _, error, _ = sys.exc_info()
+        if isinstance(error, (BrokenPipeError, ConnectionResetError, ConnectionAbortedError)):
+            return
+        super().handle_error(request, client_address)
 
 
 class WebHandler(BaseHTTPRequestHandler):
@@ -136,25 +147,15 @@ class WebHandler(BaseHTTPRequestHandler):
         elif path == "/api/prepare":
             sql_text = body.get("sql", "ALTER TABLE schemamigrate_demo.customers ADD COLUMN loyalty_level integer DEFAULT 1").strip()
             allow_risky = bool(body.get("allow_risky", False))
-            res = self.runner.prepare(sql_text, body.get("dsn"), allow_risky)
+            dataset_rows = int(body.get("dataset_rows", 1000))
+            test_mode = body.get("test_mode", "direct")
+            res = self.runner.prepare(sql_text, body.get("dsn"), allow_risky, dataset_rows, test_mode)
             self.send_json(res)
 
         elif path == "/api/copy/start":
             batch_size = int(body.get("batch_size", 250))
             throttle = float(body.get("throttle", 0.3))
             res = self.runner.start_copy(batch_size, throttle)
-            self.send_json(res)
-
-        elif path == "/api/copy/pause":
-            res = self.runner.pause_copy()
-            self.send_json(res)
-
-        elif path == "/api/copy/resume":
-            res = self.runner.resume_copy()
-            self.send_json(res)
-
-        elif path == "/api/cancel":
-            res = self.runner.cancel_migration()
             self.send_json(res)
 
         elif path == "/api/cutover":
@@ -182,7 +183,7 @@ class WebHandler(BaseHTTPRequestHandler):
 def create_server(host: str = "127.0.0.1", port: int = 8080, dsn: str | None = None) -> ThreadingHTTPServer:
     runner = MigrationRunner(dsn=dsn)
     handler_cls = type("ConfiguredWebHandler", (WebHandler,), {"runner": runner})
-    server = ThreadingHTTPServer((host, port), handler_cls)
+    server = DashboardHTTPServer((host, port), handler_cls)
     return server
 
 
@@ -192,7 +193,7 @@ def start_server(host: str = "127.0.0.1", port: int = 8080, dsn: str | None = No
     print(f"🚀 SchemaMigrate Web Dashboard running at:")
     print(f"   👉 http://{host}:{port}")
     print(f"========================================================")
-    print("Real-time migration progress, pause/cancel, and cutover UI ready.")
+    print("Real-time migration progress and cutover UI ready.")
     print("Press Ctrl+C to stop.\n")
     try:
         server.serve_forever()
