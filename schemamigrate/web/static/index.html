@@ -145,7 +145,8 @@
     }
     .slider-control input[type="range"] { width: 90px; accent-color: var(--primary); }
 
-    .dashboard-grid { display: grid; grid-template-columns: minmax(320px, 0.85fr) minmax(0, 1.5fr); gap: 18px; }
+    .dashboard-grid { display: grid; grid-template-columns: minmax(320px, 0.85fr) minmax(0, 1.5fr); gap: 18px; align-items: stretch; }
+    .details-column { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
     .card {
       padding: 18px; display: flex; flex-direction: column; gap: 14px;
     }
@@ -161,14 +162,14 @@
     .info-label { color: var(--text-muted); font-weight: 500; }
     .info-val { color: var(--text-main); font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-weight: 550; font-size: 11px; text-align: right; overflow-wrap: anywhere; }
 
-    .terminal-card { display: flex; flex-direction: column; min-height: 480px; overflow: hidden; }
+    .terminal-card { display: flex; flex-direction: column; min-height: 0; min-width: 0; overflow: hidden; }
     .terminal-header { background: #f8f9fb; padding: 11px 15px; display: flex; justify-content: space-between; align-items: center; border-bottom: 1px solid var(--border-subtle); }
     .terminal-title { font-size: 12px; font-weight: 650; color: var(--text-main); }
     .terminal-dots { display: none; }
     .terminal-dot { width: 8px; height: 8px; border-radius: 50%; }
     .dot-red { background: #c45b5b; } .dot-yellow { background: #c69231; } .dot-green { background: #45956b; }
     .terminal-logs {
-      flex: 1; padding: 14px 16px; overflow-y: auto; background: #fff;
+      flex: 1; min-height: 0; padding: 14px 16px; overflow-y: auto; overscroll-behavior: contain; background: #fff;
       font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; line-height: 1.65;
       display: flex; flex-direction: column; gap: 5px;
     }
@@ -236,6 +237,7 @@
 
     @media (max-width: 1024px) {
       .dashboard-grid { grid-template-columns: 1fr; }
+      .terminal-card { height: auto; min-height: 480px; }
       .stepper { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     }
     @media (max-width: 640px) {
@@ -365,7 +367,7 @@
     <!-- Details Grid & Console -->
     <div class="dashboard-grid">
       <!-- Left Column: Migration Metadata & Verification -->
-      <div style="display: flex; flex-direction: column; gap: 24px;">
+      <div class="details-column">
         <div class="card">
           <div class="card-title">
             <span>Migration Details</span>
@@ -682,6 +684,19 @@
       document.getElementById("terminal-logs").innerHTML = "";
     }
 
+    function syncTerminalHeight() {
+      const details = document.querySelector(".details-column");
+      const terminal = document.querySelector(".terminal-card");
+      if (!details || !terminal) return;
+
+      if (window.innerWidth <= 1024) {
+        terminal.style.height = "";
+        return;
+      }
+
+      terminal.style.height = `${details.getBoundingClientRect().height}px`;
+    }
+
     function escapeHtml(str) {
       return str.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
     }
@@ -755,6 +770,11 @@
     // Initialize on load
     window.addEventListener("DOMContentLoaded", () => {
       applyTheme(localStorage.getItem("schemamigrate-theme") || "light");
+      syncTerminalHeight();
+      window.addEventListener("resize", syncTerminalHeight);
+      if ("ResizeObserver" in window) {
+        new ResizeObserver(syncTerminalHeight).observe(document.querySelector(".details-column"));
+      }
       connectSSE();
     });
   </script>

@@ -87,10 +87,18 @@ def main():
     print("[Person B - Prateek] Running batch copy with throttle...")
     with connect(dsn) as conn:
         total_copied = 0
+        total_events_applied = 0
         while True:
             res = copy_batch(conn, migration_id, batch_size=200)
             conn.commit()
             total_copied += res["copied_this_batch"]
+
+            # Keep the shadow close to the source throughout the backfill,
+            # while bounding each online replay pass.
+            replayed = catch_up(conn, migration_id, "FORWARD", max_events=500)
+            conn.commit()
+            total_events_applied += replayed
+
             time.sleep(0.02)
             if res["copy_complete"]:
                 break
@@ -104,7 +112,8 @@ def main():
         # Catch up forward events
         events = catch_up(conn, migration_id, "FORWARD")
         conn.commit()
-        print(f"[Person B - Prateek] Replayed {events} concurrent writes from CDC log.")
+        total_events_applied += events
+        print(f"[Person B - Prateek] Replayed {total_events_applied} concurrent writes from CDC log.")
 
         # Verification
         v_res = verify_migration(conn, migration_id)

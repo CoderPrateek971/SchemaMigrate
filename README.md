@@ -50,7 +50,7 @@ A modular PostgreSQL online schema migration tool demonstrating zero-downtime, n
   - [Known Limitations & Architectural Trade-offs](#known-limitations--architectural-trade-offs)
 - [7. Project Structure and Team Contributions](#7-project-structure-and-team-contributions)
   - [Repository Tree](#repository-tree)
-  - [Team Contributions & Role Ownership](#team-contributions--role-ownership)
+  - [File Ownership and Study Guide](#file-ownership-and-study-guide)
   - [Documentation Links](#documentation-links)
 
 ---
@@ -140,7 +140,7 @@ Substitute your generated migration UUID:
 ```bash
 python mainB.py c27c6225-83e7-4007-8e68-07759a9db75d --batch-size 250 --throttle 0.02
 ```
-* **Execution:** Copies rows in batches of 250, pauses 0.02s between batches, logs percentage progress (`100.0% complete`), replays forward CDC changes, verifies multiset equivalence and MD5 checksums, and transitions status to `COPY_READY`.
+* **Execution:** Copies rows in batches of 250, pauses 0.02s between batches, logs percentage progress (`100.0% complete`), and replays up to 500 forward CDC events between batches. If writes keep producing events, Person B reports the remaining backlog; Person C's locked cutover drains the final tail and performs the authoritative comparison before swapping.
 
 #### 3. Person C — Locked Cutover and Post-Check
 ```bash
@@ -483,24 +483,19 @@ SchemaMigrate/
     └── test_core.py                    # Unit tests for SQL parser rules and migration planner heuristics
 ```
 
-### Team Contributions & Role Ownership
+### File Ownership and Study Guide
 
-Based on the project's parallel work division and repository commit history:
+Use this table to prepare for the project walkthrough and viva. The files connect each person's implementation area to the full migration workflow. Shared files are listed separately because changes to their data structures or interfaces affect multiple stages.
 
-* **Person A — Saksham Lodha:**
-  * **Role:** Migration Analyzer & Shadow Table Provisioner
-  * **Owned Components:** [schemamigrate/parser/request_parser.py](schemamigrate/parser/request_parser.py), [schemamigrate/planner.py](schemamigrate/planner.py), [schemamigrate/prepare.py](schemamigrate/prepare.py), [schemamigrate/database.py](schemamigrate/database.py), [mainA.py](mainA.py), [SETUP.md](SETUP.md).
-  * **Deliverables:** Abstract Syntax Tree (AST) validation using `pglast`, catalog risk inspection, `SAFE`/`RISKY`/`BLOCKED` heuristics, disk/time sizing estimators, shadow table creation with forward CDC trigger, and handoff serialization.
-
-* **Person B — Prateek Garg (`CoderPrateek971`):**
-  * **Role:** Batch Copy Engine & Data Seeding
-  * **Owned Components:** [schemamigrate/copy_engine.py](schemamigrate/copy_engine.py), [mainB.py](mainB.py), [scripts/create_demo_db.py](scripts/create_demo_db.py), scale seed scripts (`5k` to `1m`).
-  * **Deliverables:** Resumable primary-key keyset pagination (`WHERE id > last_key`), batch copy loop with independent commits, percentage progress calculation, batch throttling (`--throttle`), and multi-scale demo database seeders.
-
-* **Person C — Nishtha Gupta (`nishtha48-cyber`):**
-  * **Role:** Verification, Atomic Cutover & Rollback
-  * **Owned Components:** [schemamigrate/verification.py](schemamigrate/verification.py), [schemamigrate/cutover.py](schemamigrate/cutover.py), [schemamigrate/lifecycle.py](schemamigrate/lifecycle.py), [mainC.py](mainC.py), [scripts/test_concurrent_writes.py](scripts/test_concurrent_writes.py).
-  * **Deliverables:** Multi-tier verification (row counts, bidirectional `EXCEPT ALL`, MD5 row checksums, index and constraint counters), atomic table swap under exclusive lock, reverse CDC trigger installation, and zero-data-loss rollback engine.
+| Person / area | File(s) to study | Task and connection to the workflow |
+|---|---|---|
+| **Saksham Lodha — SQL parsing and planning** | [`schemamigrate/parser/request_parser.py`](schemamigrate/parser/request_parser.py)<br>[`schemamigrate/planner.py`](schemamigrate/planner.py)<br>[`schemamigrate/database.py`](schemamigrate/database.py) | Parse the supported `ALTER TABLE ... ADD COLUMN` request, inspect PostgreSQL catalog facts, and classify the plan as `SAFE`, `RISKY`, or `BLOCKED`. Explain the supported table shapes and the checks that prevent unsafe preparations. |
+| **Saksham Lodha — preparation and handoff** | [`schemamigrate/prepare.py`](schemamigrate/prepare.py)<br>[`schemamigrate/handoff.py`](schemamigrate/handoff.py)<br>[`mainA.py`](mainA.py)<br>[`SETUP.md`](SETUP.md) | Create the shadow table, add the requested column, install the forward change-capture trigger, and save a migration ID and handoff metadata for Person B. |
+| **Prateek Garg — batch copy and CDC replay** | [`schemamigrate/copy_engine.py`](schemamigrate/copy_engine.py)<br>[`mainB.py`](mainB.py)<br>[`schemamigrate/cli.py`](schemamigrate/cli.py) | Copy source rows with resumable primary-key keyset batches and durable progress. Replay up to 500 captured events between committed batches so the shadow stays closer to the live table; Person C drains the final event tail under cutover locks. |
+| **Prateek Garg — demo data and workload** | [`scripts/create_demo_db.py`](scripts/create_demo_db.py)<br>[`scripts/create_demo_db_5k.py`](scripts/create_demo_db_5k.py)<br>[`scripts/create_demo_db_10k.py`](scripts/create_demo_db_10k.py)<br>[`scripts/create_demo_db_50k.py`](scripts/create_demo_db_50k.py)<br>[`scripts/create_demo_db_1lakh.py`](scripts/create_demo_db_1lakh.py)<br>[`scripts/create_demo_db_1m.py`](scripts/create_demo_db_1m.py) | Seed databases at different scales and explain how batch size, throttling, copied-row progress, and dataset size affect the demonstration. |
+| **Nishtha Gupta — verification, cutover, and rollback** | [`schemamigrate/verification.py`](schemamigrate/verification.py)<br>[`schemamigrate/cutover.py`](schemamigrate/cutover.py)<br>[`schemamigrate/lifecycle.py`](schemamigrate/lifecycle.py)<br>[`mainC.py`](mainC.py)<br>[`scripts/test_concurrent_writes.py`](scripts/test_concurrent_writes.py) | Check row counts and data parity, acquire the final table locks, replay remaining events, and swap names atomically. Explain reverse change capture, rollback, and finalization, including the new-column rollback limitation. |
+| **Nishtha Gupta — web dashboard** | [`schemamigrate/web/runner.py`](schemamigrate/web/runner.py)<br>[`schemamigrate/web/server.py`](schemamigrate/web/server.py)<br>[`schemamigrate/web/static/index.html`](schemamigrate/web/static/index.html)<br>[`mainWeb.py`](mainWeb.py) | Connect the browser UI to migration operations, stream progress and logs with server-sent events, and show migration status, verification, cutover, and rollback controls. |
+| **Shared integration — all members** | [`schemamigrate/models.py`](schemamigrate/models.py)<br>[`schemamigrate/state.py`](schemamigrate/state.py)<br>[`schemamigrate/sql_templates.py`](schemamigrate/sql_templates.py)<br>[`tests/test_core.py`](tests/test_core.py)<br>[`tests/test_web.py`](tests/test_web.py)<br>[`README.md`](README.md)<br>[`MANUAL.md`](MANUAL.md) | Coordinate changes to migration metadata, lifecycle states, and SQL templates because these connect planning, copying, verification, and cutover. Review the runbook and tests together to understand the end-to-end contract. |
 
 ---
 

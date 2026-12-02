@@ -33,7 +33,10 @@ SQL_TEMPLATES = {'capture_api.sql': {'capture_function': 'CREATE OR REPLACE FUNC
                                          'END;\n'
                                          '$function$'},
 
- 'catchup_api.sql': {'delete_target_key': 'DELETE FROM {target} WHERE {key} = {typed_key}',
+ 'catchup_api.sql': {'count_pending_events': 'SELECT count(*) FROM {meta}.change_events '
+                                            'WHERE migration_id = %s AND direction = %s AND '
+                                            'processed = false',
+                     'delete_target_key': 'DELETE FROM {target} WHERE {key} = {typed_key}',
                      'find_current_row': 'SELECT {columns} FROM {source}\n'
                                         'WHERE {key} = (jsonb_populate_record(NULL::{source}, '
                                         '%s::jsonb)).{key}',

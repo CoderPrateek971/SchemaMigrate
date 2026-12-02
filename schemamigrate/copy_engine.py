@@ -152,16 +152,23 @@ def _apply_event(connection, migration, direction, old_row, new_row):
         cur.execute(insert, current)
 
 
-def catch_up(connection, migration_id, direction="FORWARD", batch_size=500):
+def catch_up(connection, migration_id, direction="FORWARD", batch_size=500, max_events=None):
     if direction not in ("FORWARD", "REVERSE"):
         raise ValueError("direction must be FORWARD or REVERSE")
+    if batch_size < 1:
+        raise ValueError("batch_size must be at least 1")
+    if max_events is not None and max_events < 1:
+        raise ValueError("max_events must be at least 1 when provided")
     mid = UUID(str(migration_id))
     total = 0
     while True:
+        limit = batch_size if max_events is None else min(batch_size, max_events - total)
+        if limit <= 0:
+            return total
         migration = get_migration(connection, mid, lock=True)
         with connection.cursor() as cur:
             cur.execute(load_sql("catchup_api.sql", "pending_events").format(meta=META),
-                        (mid, direction, batch_size))
+                        (mid, direction, limit))
             events = cur.fetchall()
         if not events:
             return total
@@ -171,3 +178,12 @@ def catch_up(connection, migration_id, direction="FORWARD", batch_size=500):
                 cur.execute(load_sql("catchup_api.sql", "mark_event_processed").format(meta=META),
                             (event_id,))
             total += 1
+
+
+def count_pending_events(connection, migration_id, direction="FORWARD"):
+    if direction not in ("FORWARD", "REVERSE"):
+        raise ValueError("direction must be FORWARD or REVERSE")
+    with connection.cursor() as cur:
+        cur.execute(load_sql("catchup_api.sql", "count_pending_events").format(meta=META),
+                    (UUID(str(migration_id)), direction))
+        return cur.fetchone()[0]

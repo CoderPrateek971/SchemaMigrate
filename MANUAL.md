@@ -65,15 +65,15 @@ To run Person B's whole flow in one command, use the UUID printed by `mainA.py`:
 python mainB.py MIGRATION_UUID
 ```
 
-It reads Person A's saved handoff, copies rows in committed batches, applies captured forward events, verifies the shadow, and prints whether Person C can proceed. Add `--batch-size 250` to use smaller batches. The individual commands below remain available when demonstrating each sub-step separately.
+It reads Person A's saved handoff, copies rows in committed batches, and replays up to 500 captured forward events between batches. After the base copy, it applies one more bounded replay batch. If events remain because writes are still arriving, Person C's locked cutover drains the final tail and performs the authoritative comparison. Add `--batch-size 250` to use smaller row batches. The individual commands below remain available when demonstrating each sub-step separately.
 
-Copy all batches, with each batch committed independently so the run can resume:
+Copy all batches, with each base-copy batch committed independently and up to 500 CDC events replayed between batches:
 
 ```sh
 python main.py copy MIGRATION_UUID --all
 ```
 
-For one batch at a time, use `python main.py copy MIGRATION_UUID --batch-size 250` and check progress with `python main.py status MIGRATION_UUID`.
+For one batch at a time, use `python main.py copy MIGRATION_UUID --batch-size 250`; each invocation also replays up to 500 forward events. Check progress with `python main.py status MIGRATION_UUID`.
 
 To demonstrate concurrent writes, run this in psql while batches are being copied:
 
@@ -84,7 +84,7 @@ UPDATE schemamigrate_demo.customers SET full_name = 'Customer One Updated' WHERE
 DELETE FROM schemamigrate_demo.customers WHERE id = 2;
 ```
 
-Then replay events and check data:
+`mainB.py` and `main.py copy` replay up to 500 events after each copy batch. For manual catch-up, each invocation applies at most 500 events by default; repeat it while writes are active, then check data once the backlog is drained:
 
 ```sh
 python main.py catch-up MIGRATION_UUID
@@ -92,7 +92,9 @@ python main.py verify MIGRATION_UUID
 python main.py handoff MIGRATION_UUID
 ```
 
-Verification is point-in-time. Cutover does the final full comparison under locks.
+Use `python main.py catch-up MIGRATION_UUID --max-events 2000` to apply a larger bounded online pass. Cutover always performs an unbounded final drain after acquiring locks, when no new source writes can add forward events.
+
+Verification is point-in-time. If pending events remain, Person B reports the backlog rather than waiting indefinitely for it to reach zero. Cutover stops new writes to the source, drains the finite remaining event tail, and does the final full comparison under locks.
 
 ## 5. Person C: cutover and rollback
 

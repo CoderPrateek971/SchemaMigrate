@@ -48,6 +48,8 @@ def build_parser():
     catch = commands.add_parser("catch-up", help="Replay captured writes")
     catch.add_argument("migration_id")
     catch.add_argument("--direction", choices=("FORWARD", "REVERSE"), default="FORWARD")
+    catch.add_argument("--max-events", type=int, default=500,
+                       help="Maximum events to replay in this online pass (default: 500)")
     for name, help_text in (
         ("verify", "Compare original columns in source and shadow"),
         ("handoff", "Print Person B's persisted input metadata"),
@@ -100,6 +102,9 @@ def main(argv=None):
             # One transaction per batch keeps progress durable and resumable.
             with connect(dsn) as conn:
                 result = copy_batch(conn, args.migration_id, args.batch_size)
+            with connect(dsn) as conn:
+                replayed = catch_up(conn, args.migration_id, "FORWARD", max_events=500)
+            result["forward_events_applied"] = replayed
             this_run += result["copied_this_batch"]
             if result["copy_complete"] or not args.all:
                 result["copied_this_run"] = this_run
@@ -109,7 +114,9 @@ def main(argv=None):
                 time.sleep(args.throttle)
     with connect(dsn) as conn:
         if args.command == "catch-up":
-            _json({"events_applied": catch_up(conn, args.migration_id, args.direction)})
+            _json({"events_applied": catch_up(
+                conn, args.migration_id, args.direction, max_events=args.max_events
+            )})
         elif args.command == "verify":
             _json(verify_migration(conn, args.migration_id))
         elif args.command == "handoff":

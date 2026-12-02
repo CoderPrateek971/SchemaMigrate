@@ -4,7 +4,7 @@ import json
 import os
 import time
 
-from schemamigrate.copy_engine import catch_up, copy_batch
+from schemamigrate.copy_engine import catch_up, copy_batch, count_pending_events
 from schemamigrate.database import connect
 from schemamigrate.handoff import create_handoff
 from schemamigrate.state import get_status
@@ -76,6 +76,16 @@ def main():
                 f"Copied {result['copied_this_batch']} rows in this batch; "
                 f"{result['copied_total']} total{progress_text}."
             )
+
+            # Drain a bounded slice between committed copy batches so the CDC
+            # backlog does not wait until the entire backfill has finished.
+            events_applied = catch_up(
+                connection, migration_id, "FORWARD", max_events=500
+            )
+            connection.commit()
+            if events_applied:
+                print(f"Replayed {events_applied} concurrent-write events.")
+
             if result["copy_complete"]:
                 break
 
@@ -83,27 +93,34 @@ def main():
             if args.throttle > 0:
                 time.sleep(args.throttle)
 
-        events_applied = catch_up(connection, migration_id, "FORWARD")
+        # One final bounded online drain. Any tail that remains is drained
+        # under the cutover locks, where new source writes are blocked.
+        final_events = catch_up(
+            connection, migration_id, "FORWARD", max_events=500
+        )
+        events_applied += final_events
         connection.commit()
-        verification = verify_migration(connection, migration_id)
+        pending_events = count_pending_events(connection, migration_id, "FORWARD")
+        if pending_events:
+            verification = {
+                "verified": False,
+                "reason": "Forward events remain pending; Person C will drain and compare under cutover locks.",
+                "pending_events": pending_events,
+            }
+        else:
+            verification = verify_migration(connection, migration_id)
         status = get_status(connection, migration_id)
 
     print("\nPerson B (Prateek) result:")
     print(json.dumps({
         "migration_id": migration_id,
         "copied_this_run": copied_this_run,
-        "forward_events_applied": events_applied,
+        "forward_events_applied_before_cutover": events_applied,
+        "pending_events_before_cutover": pending_events,
         "verification": verification,
         "migration_status": status,
-        "next": (
-            "Ready for Person C (Nishtha)'s locked cutover."
-            if verification["verified"]
-            else "Do not cut over; investigate the verification result."
-        ),
+        "next": "Person C can run cutover; it drains the final event tail and performs the authoritative locked comparison.",
     }, indent=2, default=str))
-
-    if not verification["verified"]:
-        raise SystemExit("Person B verification did not pass; cutover is not ready.")
 
 
 if __name__ == "__main__":

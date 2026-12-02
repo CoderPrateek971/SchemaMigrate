@@ -12,7 +12,7 @@ from uuid import UUID, uuid4
 from zoneinfo import ZoneInfo
 
 try:
-    from schemamigrate.copy_engine import catch_up, copy_batch
+    from schemamigrate.copy_engine import catch_up, copy_batch, count_pending_events
     from schemamigrate.cutover import cutover, rollback
     from schemamigrate.database import connect, inspect_request
     from schemamigrate.handoff import create_handoff
@@ -277,6 +277,7 @@ class MigrationRunner:
             }
             with self.lock:
                 self.session["events_applied"] = concurrent_events
+                self.session["events_pending"] = 0
                 self.session["verification"] = verif
                 self.session["status"] = "COPY_READY"
                 self.session["copy_complete"] = True
@@ -314,12 +315,22 @@ class MigrationRunner:
         throttle = self.session["throttle"]
         concurrent_writer: threading.Thread | None = None
         writer_errors: list[Exception] = []
+        events_applied = 0
 
         try:
             while True:
                 with connect(self.dsn) as conn:
                     result = copy_batch(conn, mid, batch_size)
                     conn.commit()
+
+                # Replay a bounded CDC slice after each durable base-copy
+                # batch, keeping the shadow closer to the live table.
+                with connect(self.dsn) as conn:
+                    replayed = catch_up(conn, mid, "FORWARD", max_events=500)
+                    conn.commit()
+                events_applied += replayed
+                if replayed:
+                    self.log(f"Replayed {replayed} concurrent-write events.", "info")
 
                 with self.lock:
                     self.session["copied_rows"] = result["copied_total"]
@@ -356,24 +367,41 @@ class MigrationRunner:
                 if throttle > 0:
                     time.sleep(throttle)
 
-            self.log("Catching up forward change capture events...", "info")
+            self.log("Applying final bounded forward change-capture batch...", "info")
             with connect(self.dsn) as conn:
-                events = catch_up(conn, mid, "FORWARD")
+                events = catch_up(conn, mid, "FORWARD", max_events=500)
+                events_applied += events
                 conn.commit()
-                verif = verify_migration(conn, mid)
+                pending_events = count_pending_events(conn, mid, "FORWARD")
+                if pending_events:
+                    verif = {
+                        "verified": False,
+                        "reason": "Forward events remain pending; cutover will drain and compare under locks.",
+                        "pending_events": pending_events,
+                    }
+                else:
+                    verif = verify_migration(conn, mid)
                 get_status(conn, mid)
 
             with self.lock:
-                self.session["events_applied"] = events
+                self.session["events_applied"] = events_applied
+                self.session["events_pending"] = pending_events
                 self.session["verification"] = verif
                 self.session["status"] = "COPY_READY"
                 self.session["copy_complete"] = True
 
-            self.log(
-                f"Catch-up complete ({events} events applied). Verification: "
-                f"{'PASSED' if verif.get('verified') else 'FAILED'}. Ready for cutover.",
-                "success" if verif.get("verified") else "error",
-            )
+            if pending_events:
+                self.log(
+                    f"Pre-cutover replay applied {events_applied} events; "
+                    f"{pending_events} remain. Final replay and comparison will run under cutover locks.",
+                    "warn",
+                )
+            else:
+                self.log(
+                    f"Pre-cutover replay applied {events_applied} events. "
+                    f"Verification: {'PASSED' if verif.get('verified') else 'NOT PASSED'}. Ready for cutover.",
+                    "success" if verif.get("verified") else "error",
+                )
             self.broadcast("state_change", self.get_state())
         except Exception as e:
             self.log(f"Worker encountered error: {e}", "error")

@@ -147,7 +147,7 @@ def main():
 
         raise SystemExit(
             f"Person C cannot cut over status {status['status']}. "
-            "Person B must finish copying and verification first."
+            "Person B must finish the base copy first; cutover performs the final locked replay and comparison."
         )
 
 
