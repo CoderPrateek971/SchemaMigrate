@@ -352,13 +352,18 @@
         <div class="btn-group">
           <div class="slider-control">
             <span>Throttle:</span>
-            <input type="range" id="throttle-range" min="0" max="1" step="0.1" value="0" onchange="updateThrottle(this.value)">
+            <input type="range" id="throttle-range" min="0" max="1" step="0.1" value="0" oninput="updateThrottle(this.value)" onchange="updateThrottle(this.value)">
             <span id="throttle-val">0s</span>
           </div>
           <div class="slider-control">
             <span>Batch:</span>
-            <input type="range" id="batch-range" min="100" max="10000" step="500" value="1000" onchange="updateBatch(this.value)">
+            <input type="range" id="batch-range" min="100" max="10000" step="100" value="1000" oninput="updateBatch(this.value)" onchange="updateBatch(this.value)">
             <span id="batch-val">1,000</span>
+          </div>
+          <div class="slider-control">
+            <span>Writes:</span>
+            <input type="range" id="writes-range" min="1" max="1000" step="1" value="5" oninput="updateWrites(this.value)" onchange="updateWrites(this.value)">
+            <span id="writes-val">5</span>
           </div>
         </div>
       </div>
@@ -718,7 +723,8 @@
     function startCopy() {
       const batch = parseInt(document.getElementById("batch-range").value);
       const throttle = parseFloat(document.getElementById("throttle-range").value);
-      postAction("/api/copy/start", { batch_size: batch, throttle: throttle });
+      const concurrentWrites = parseInt(document.getElementById("writes-range").value);
+      postAction("/api/copy/start", { batch_size: batch, throttle: throttle, concurrent_writes: concurrentWrites });
     }
 
     function confirmCutover() {
@@ -748,6 +754,10 @@
 
     function updateBatch(val) {
       document.getElementById("batch-val").innerText = Number(val).toLocaleString();
+    }
+
+    function updateWrites(val) {
+      document.getElementById("writes-val").innerText = Number(val).toLocaleString();
     }
 
     // Modal

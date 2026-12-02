@@ -155,7 +155,8 @@ class WebHandler(BaseHTTPRequestHandler):
         elif path == "/api/copy/start":
             batch_size = int(body.get("batch_size", 250))
             throttle = float(body.get("throttle", 0.3))
-            res = self.runner.start_copy(batch_size, throttle)
+            concurrent_writes = int(body.get("concurrent_writes", 5))
+            res = self.runner.start_copy(batch_size, throttle, concurrent_writes)
             self.send_json(res)
 
         elif path == "/api/cutover":

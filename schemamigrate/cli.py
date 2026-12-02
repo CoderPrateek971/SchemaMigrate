@@ -17,10 +17,12 @@ from schemamigrate.verification import verify_migration
 
 
 def _json(value):
+    """Pretty-print command output as JSON."""
     print(json.dumps(value, indent=2, default=str))
 
 
 def _dsn(args):
+    """Resolve PostgreSQL DSN from --dsn flag or SCHEMAMIGRATE_DSN env var."""
     value = args.dsn or os.getenv("SCHEMAMIGRATE_DSN")
     if not value:
         raise SystemExit("Set SCHEMAMIGRATE_DSN or pass --dsn.")
@@ -28,6 +30,7 @@ def _dsn(args):
 
 
 def _confirm(word):
+    """Require an exact uppercase confirmation word before mutating DB objects."""
     return input(f"This changes database objects. Type {word} to continue: ") == word
 
 
@@ -35,11 +38,15 @@ def build_parser():
     parser = argparse.ArgumentParser(prog="main.py", description="Plan and run the SchemaMigrate V1 demo flow.")
     parser.add_argument("--dsn", help="PostgreSQL connection string (or set SCHEMAMIGRATE_DSN)")
     commands = parser.add_subparsers(dest="command", required=True)
+
+    # Person A commands: parse SQL, inspect catalog/risks, and prepare shadow table + trigger.
     plan = commands.add_parser("plan", help="Inspect PostgreSQL and print a plan")
     plan.add_argument("--sql", required=True)
     prep = commands.add_parser("prepare", help="Create shadow table and change capture")
     prep.add_argument("--sql", required=True)
     prep.add_argument("--allow-risky", action="store_true")
+
+    # Person B commands: resumable keyset batch copy and bounded forward CDC replay.
     cp = commands.add_parser("copy", help="Copy one batch, or resume until finished")
     cp.add_argument("migration_id")
     cp.add_argument("--batch-size", type=int, default=1000)
@@ -50,6 +57,8 @@ def build_parser():
     catch.add_argument("--direction", choices=("FORWARD", "REVERSE"), default="FORWARD")
     catch.add_argument("--max-events", type=int, default=500,
                        help="Maximum events to replay in this online pass (default: 500)")
+
+    # Person B verification/handoff and Person C cutover/rollback/lifecycle commands.
     for name, help_text in (
         ("verify", "Compare original columns in source and shadow"),
         ("handoff", "Print Person B's persisted input metadata"),
@@ -61,6 +70,8 @@ def build_parser():
     ):
         sub = commands.add_parser(name, help=help_text)
         sub.add_argument("migration_id")
+
+    # Web dashboard entry point.
     dash = commands.add_parser("dashboard", help="Start the real-time Web Dashboard")
     dash.add_argument("--host", default="127.0.0.1", help="Host to bind to (default: 127.0.0.1)")
     dash.add_argument("--port", type=int, default=8080, help="Port to listen on (default: 8080)")
@@ -69,12 +80,17 @@ def build_parser():
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
+
+    # Launch the web UI server directly (DSN can also be configured inside the UI).
     if args.command == "dashboard":
         from schemamigrate.web.server import start_server
         dsn = args.dsn or os.getenv("SCHEMAMIGRATE_DSN")
         start_server(host=args.host, port=args.port, dsn=dsn)
         return
+
     dsn = _dsn(args)
+
+    # Person A flow: parse ALTER TABLE SQL, inspect catalog, and optionally prepare shadow.
     if args.command in ("plan", "prepare"):
         request = from_sql(args.sql)
         with connect(dsn) as conn:
@@ -92,10 +108,13 @@ def main(argv=None):
             _json(prepare_migration(conn, request, plan, args.allow_risky))
         return
 
+    # Require explicit confirmation before cutover, rollback, abort, or finalize.
     words = {"cutover": "CUTOVER", "rollback": "ROLLBACK", "abort": "ABORT", "finalize": "FINALIZE"}
     if args.command in words and not _confirm(words[args.command]):
         print("Cancelled.")
         return
+
+    # Person B copy loop: copy one batch (or all with --all) and replay pending CDC events.
     if args.command == "copy":
         this_run = 0
         while True:
@@ -112,6 +131,8 @@ def main(argv=None):
                 return
             if args.throttle > 0:
                 time.sleep(args.throttle)
+
+    # Single-step dispatch for Person B/C inspection and lifecycle actions.
     with connect(dsn) as conn:
         if args.command == "catch-up":
             _json({"events_applied": catch_up(

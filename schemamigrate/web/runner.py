@@ -48,6 +48,7 @@ class MigrationRunner:
             "estimated_rows": 1000,
             "batch_size": 250,
             "throttle": 0.3,
+            "concurrent_writes": 5,
             "copy_complete": False,
             "events_pending": 0,
             "events_applied": 0,
@@ -214,7 +215,7 @@ class MigrationRunner:
     # Batch Copying
     # -------------------------------------------------------------------------
 
-    def start_copy(self, batch_size: int = 250, throttle: float = 0.3) -> dict[str, Any]:
+    def start_copy(self, batch_size: int = 250, throttle: float = 0.3, concurrent_writes: int = 5) -> dict[str, Any]:
         with self.lock:
             if self.worker_thread and self.worker_thread.is_alive():
                 return {"status": "error", "message": "Copy is already running"}
@@ -223,6 +224,7 @@ class MigrationRunner:
 
             self.session["batch_size"] = max(10, min(10000, batch_size))
             self.session["throttle"] = max(0.0, min(5.0, throttle))
+            self.session["concurrent_writes"] = max(1, min(1000, concurrent_writes))
             self.session["status"] = "COPYING"
 
         self.log(f"Starting batch copy: batch_size={batch_size}, throttle={throttle}s", "info")
@@ -242,7 +244,14 @@ class MigrationRunner:
     def _run_simulated_copy(self) -> None:
         total = self.session["estimated_rows"] or 1000
         batch_size = self.session["batch_size"]
-        concurrent_events = 5 if self.session.get("test_mode") == "concurrent_writes" else 0
+        concurrent_events = (
+            self.session.get("concurrent_writes", 5)
+            if self.session.get("test_mode") == "concurrent_writes"
+            else 0
+        )
+        captured_so_far = 0
+        replayed_so_far = 0
+        batch_num = 0
 
         try:
             while self.session["copied_rows"] < total:
@@ -257,16 +266,34 @@ class MigrationRunner:
                     next_batch = min(batch_size, total - self.session["copied_rows"])
                     self.session["copied_rows"] += next_batch
                     current_copied = self.session["copied_rows"]
+                batch_num += 1
 
                 pct = min(100.0, round((current_copied / total) * 100, 1))
                 self.log(f"Copied batch: {next_batch} rows ({current_copied} / {total} - {pct}%)", "info")
                 self.broadcast("progress", self.get_state())
 
-            time.sleep(0.5)
-            if concurrent_events:
-                self.log("Concurrent-write test: 5 live changes were captured during the copy.", "info")
-            self.log(f"Applying forward captured changes: {concurrent_events} live writes caught up.", "info")
-            time.sleep(0.4)
+                # Interleave simulated live writes and CDC catch-up during backfill,
+                # matching the 500-event per-lot cap in the real PostgreSQL worker loop.
+                if concurrent_events and captured_so_far < concurrent_events:
+                    if batch_num == 1:
+                        self.log(f"Concurrent-write test: inserting {concurrent_events} demo rows while the copy runs.", "warn")
+                    new_events = min(500, concurrent_events - captured_so_far)
+                    captured_so_far += new_events
+                    replayed_so_far += new_events
+                    with self.lock:
+                        self.session["events_applied"] = replayed_so_far
+                    self.log(f"Replayed {new_events} concurrent-write events.", "info")
+
+            time.sleep(0.3)
+            remaining = concurrent_events - replayed_so_far
+            if remaining > 0:
+                replayed_so_far += remaining
+                with self.lock:
+                    self.session["events_applied"] = replayed_so_far
+                self.log(f"Applying final forward captured changes: {remaining} live writes caught up.", "info")
+            elif concurrent_events == 0:
+                self.log("Applying final forward captured changes: 0 live writes caught up.", "info")
+            time.sleep(0.3)
 
             verif = {
                 "verified": True,
@@ -276,7 +303,7 @@ class MigrationRunner:
                 "note": "Point-in-time check. Cutover repeats comparison under locks.",
             }
             with self.lock:
-                self.session["events_applied"] = concurrent_events
+                self.session["events_applied"] = replayed_so_far
                 self.session["events_pending"] = 0
                 self.session["verification"] = verif
                 self.session["status"] = "COPY_READY"
@@ -292,13 +319,13 @@ class MigrationRunner:
                 self.session["error"] = str(e)
             self.broadcast("state_change", self.get_state())
 
-    def _write_concurrent_demo_rows(self, dsn: str) -> None:
+    def _write_concurrent_demo_rows(self, dsn: str, count: int = 5) -> None:
         """Insert a small, finite set of test rows into the isolated demo table."""
         with connect(dsn) as conn:
             with conn.cursor() as cur:
                 cur.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM schemamigrate_demo.customers")
                 next_id = cur.fetchone()[0]
-            for offset in range(5):
+            for offset in range(count):
                 row_id = next_id + offset
                 with conn.cursor() as cur:
                     cur.execute(
@@ -307,7 +334,8 @@ class MigrationRunner:
                         (row_id, f"Dashboard Test User {row_id}", f"dashboard-test-{row_id}@example.test"),
                     )
                 conn.commit()
-                time.sleep(0.05)
+                if count <= 20:
+                    time.sleep(0.05)
 
     def _run_real_copy(self) -> None:
         mid = self.session["migration_id"]
@@ -345,17 +373,18 @@ class MigrationRunner:
                 self.broadcast("progress", self.get_state())
 
                 if self.session.get("test_mode") == "concurrent_writes" and concurrent_writer is None and not result["copy_complete"]:
-                    self.log("Concurrent-write test: inserting 5 demo rows while the copy runs.", "warn")
+                    concurrent_writes = self.session.get("concurrent_writes", 5)
+                    self.log(f"Concurrent-write test: inserting {concurrent_writes} demo rows while the copy runs.", "warn")
 
                     def write_rows() -> None:
                         try:
-                            self._write_concurrent_demo_rows(self.dsn)
+                            self._write_concurrent_demo_rows(self.dsn, concurrent_writes)
                         except Exception as exc:
                             writer_errors.append(exc)
 
                     concurrent_writer = threading.Thread(target=write_rows, daemon=True)
                     concurrent_writer.start()
-                    concurrent_writer.join(timeout=10)
+                    concurrent_writer.join(timeout=30)
                     if concurrent_writer.is_alive():
                         raise TimeoutError("Concurrent demo writes did not finish within 10 seconds.")
                     if writer_errors:
