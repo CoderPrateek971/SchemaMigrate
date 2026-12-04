@@ -137,7 +137,7 @@ def main():
         conn.commit()
         print(f"[Person C - Nishtha] Rollback successful: {rb_res['status']}")
 
-    print("\n✅ ALL TESTS PASSED: Zero-downtime batch copy, concurrent CDC replay, and rollback verified!")
+    print("\n ALL TESTS PASSED: Zero-downtime batch copy, concurrent CDC replay, and rollback verified!")
 
 
 if __name__ == "__main__":
